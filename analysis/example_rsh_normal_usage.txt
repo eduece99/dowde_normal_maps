@@ -1,0 +1,145 @@
+RSHDIR=".../tau/texture_share"
+cp "$RSHDIR/tau_mounted_knarloc_weapons.rsh.bak" "$RSHDIR/tau_mounted_knarloc_weapons.rsh"
+python3 rsh_editor.py --add-texture \
+  "$RSHDIR/tau_mounted_knarloc_weapons.rsh" \
+  "$RSHDIR/tau_mounted_knarloc_weapons.rsh2" \
+  "tau_mounted_knarloc_weapons" \
+  "art/ebps/races/tau/texture_share/tau_mounted_knarloc_weapons_normal" \
+  3 \
+  --valueA 9 --valueC 5
+  
+# reflectivity
+RSHDIR="/home/edmund/.steam/steam/steamapps/compatdata/3556750/pfx/drive_c/users/steamuser/AppData/Roaming/Relic Entertainment/Dawn of War/Mods/TTRU_mod/Mod/Data/Art/EBPs/races/Chaos/texture_share/"
+TEXNAME="bike_wheel"
+python3 rsh_editor.py --add-texture \
+  "$RSHDIR/$TEXNAME.rsh" \
+  "$RSHDIR/$TEXNAME.rsh2" \
+  "$TEXNAME" \
+  "/home/edmund/Documents/dow_modding/data/art/ebps/races/chaos/texture_share/$TEXNAME_normal" \
+  3 \
+  --valueA 9 --valueC 5
+
+# ordinary texture
+RSHDIR="/home/edmund/.steam/steam/steamapps/compatdata/3556750/pfx/drive_c/users/steamuser/AppData/Roaming/Relic Entertainment/Dawn of War/Mods/TTRU_mod/Mod/Data/Art/EBPs/races/Chaos/texture_share/"
+TEXNAME="bike_wheel"
+python3 rsh_editor.py --add-texture \
+  "$RSHDIR/$TEXNAME.rsh" \
+  "$RSHDIR/$TEXNAME.rsh2" \
+  "$TEXNAME" \
+  "/home/edmund/Documents/dow_modding/data/art/ebps/races/chaos/texture_share/$TEXNAME_normal" \
+  3 \
+  --valueA 1 --valueC 0
+
+# extraction of textures (dds) from an rtx or rsh file:
+python3 ../../ModTools/DLLinjection/tools/extract_textures.py obliterator_default_spc.rtx . 
+  
+# checking of existing normal maps
+python3 ModTools/DLLinjection/tools/check_normalmaps.py ./normalmaps/
+  
+# For converting normal maps into something the winmm.dll file can use
+python3 ModTools/DLLinjection/tools/prep_normalmap.py my_normal.tga \
+  normalmaps/chaos_marine_unit_codex_normal.nmap --flip-v \
+  --rsh ".../DowXP/Mod/Data/Art/EBPs/races/chaos/texture_share/chaos_marine_unit_codex.rsh" \
+  --tex chaos_marine_unit_codex
+
+RSHDIR="/home/edmund/.steam/steam/steamapps/compatdata/3556750/pfx/drive_c/users/steamuser/AppData/Roaming/Relic Entertainment/Dawn of War/Mods/TTRU_mod/Mod/Data/Art/EBPs/races/tau/texture_share"
+TGADIR="/home/edmund/.steam/steam/steamapps/compatdata/3556750/pfx/drive_c/users/steamuser/AppData/Roaming/Relic Entertainment/Dawn of War/Mods/TTRU_mod/DataSrc/TTRU_mod/Art/EBPs/Races/tau/texture_share"
+
+python3 ModTools/DLLinjection/tools/prep_normalmap.py "$TGADIR/tau_assorted_textures_TTRU_normal.tga" \
+  normalmaps/tau_assorted_textures_ttru_normal.nmap \
+  --rsh "$RSHDIR/tau_assorted_textures_ttru.rsh" --flip-v \
+  --tex tau_assorted_textures_ttru
+  
+
+python3 ModTools/DLLinjection/tools/prep_normalmap.py "$TGADIR/tau_mounted_knarloc_weapons_normal.TGA" \
+  normalmaps/tau_mounted_knarloc_weapons_normal.tga.nmap --flip-v \
+  --rsh "$RSHDIR/tau_mounted_knarloc_weapons.rsh" \
+  --tex tau_mounted_knarloc_weapons
+
+  
+# Chaos - find all possible CRCs for a texture
+python3 ModTools/DLLinjection/tools/find_texture_crcs.py chaos_bike \
+  --root "/home/edmund/.steam/steam/steamapps/compatdata/3556750/pfx/drive_c/users/steamuser/AppData/Roaming/Relic Entertainment/Dawn of War/Mods"
+  
+python3 ModTools/DLLinjection/tools/find_texture_crcs.py chaos_bike --tex chaos_bike \
+  --write normalmaps/chaos_bike_normal.crcs
+
+  
+RSHDIR="/home/edmund/.steam/steam/steamapps/compatdata/3556750/pfx/drive_c/users/steamuser/AppData/Roaming/Relic Entertainment/Dawn of War/Mods/TTRU_mod/Mod/Data/Art/EBPs/races/Chaos/texture_share"
+TGADIR="/home/edmund/Documents/dow_modding/data/art/ebps/races/chaos/texture_share"
+
+python3 ModTools/DLLinjection/tools/prep_normalmap.py "$TGADIR/trophies_normal.TGA" \
+  normalmaps/trophies_normal.nmap \
+  --rsh "$RSHDIR/trophies.rsh" \
+  --tex trophies
+  
+python3 ModTools/DLLinjection/tools/prep_normalmap.py "$TGADIR/bike_wheel_normal.TGA" \
+  normalmaps/bike_wheel_normal.nmap --flip-v \
+  --rsh "$RSHDIR/bike_wheel.rsh" \
+  --tex bike_wheel
+  
+python3 ModTools/DLLinjection/tools/prep_normalmap.py "$TGADIR/obliterator_normal.tga" \
+  normalmaps/obliterator_normal.nmap \
+  --crc 0x0
+  
+python3 ModTools/DLLinjection/tools/prep_normalmap.py "$TGADIR/chaos_cultist_unit_normal.tga" \
+  normalmaps/chaos_cultist_unit_normal.nmap \
+  --crc 0x0
+
+python3 ModTools/DLLinjection/tools/prep_normalmap.py "$TGADIR/bloodthirster_wings_normal.tga" \
+  normalmaps/bloodthirster_wings_normal.tga.nmap \
+  --crc 0x271638b4
+  
+python3 ModTools/DLLinjection/tools/prep_normalmap.py "$TGADIR/bloodthirster_legs_normal.tga" \
+  normalmaps/bloodthirster_legs_normal.tga.nmap \
+  --crc 0xa54506ee
+  
+python3 ModTools/DLLinjection/tools/prep_normalmap.py "$TGADIR/bloodthirster_torso_head_normal.tga" \
+  normalmaps/bloodthirster_torso_head_normal.tga.nmap \
+  --crc 0x02f26d18
+  
+# 2) Same normal map, but for another CRC the game can bind (WTP/rtx/other variant)
+python3 ModTools/DLLinjection/tools/prep_normalmap.py \
+  normalmaps/bloodthirster_torso_head_normal.tga.nmap \
+  normalmaps/bloodthirster_torso_head_normal_wtp.tga.nmap \
+  --set-crc 0x7f155f62   
+  
+python3 ModTools/DLLinjection/tools/prep_normalmap.py \
+  normalmaps/bloodthirster_wings_normal.tga.nmap \
+  normalmaps/bloodthirster_wings_normal_wtp.tga.nmap \
+  --set-crc 0x9ff6c682
+
+python3 ModTools/DLLinjection/tools/prep_normalmap.py \
+  normalmaps/bloodthirster_legs_normal.tga.nmap \
+  normalmaps/bloodthirster_legs_normal_wtp.tga.nmap \
+  --set-crc 0x0e95af82
+  
+  
+  
+RSHDIR="/home/edmund/.steam/steam/steamapps/compatdata/3556750/pfx/drive_c/users/steamuser/AppData/Roaming/Relic Entertainment/Dawn of War/Mods/TTRU_mod/Mod/Data/Art/EBPs/races/Space_Marines/texture_share"
+TGADIR="/home/edmund/.steam/steam/steamapps/compatdata/3556750/pfx/drive_c/users/steamuser/AppData/Roaming/Relic Entertainment/Dawn of War/Mods/TTRU_mod/DataSrc/TTRU_mod/Art/EBPs/Races/Space_Marines/Texture_Share"
+
+python3 ModTools/DLLinjection/tools/prep_normalmap.py "$TGADIR/devastator_unit_normal.tga" \
+  normalmaps/devastator_unit_normal.tga.nmap --flip-v \
+  --rsh "$RSHDIR/devastator_unit.rsh" \
+  --tex devastator_unit
+  
+RSHDIR="/home/edmund/.steam/steam/steamapps/compatdata/3556750/pfx/drive_c/users/steamuser/AppData/Roaming/Relic Entertainment/Dawn of War/Mods/TTRU_mod/Mod/Data/Art/EBPs/races/orks/texture_share"
+TGADIR="/home/edmund/.steam/steam/steamapps/compatdata/3556750/pfx/drive_c/users/steamuser/AppData/Roaming/Relic Entertainment/Dawn of War/Mods/TTRU_mod/DataSrc/TTRU_mod/Art/EBPs/Races/orks/texture_share"
+
+python3 ModTools/DLLinjection/tools/prep_normalmap.py "$TGADIR/squiggoth_body_normal.tga" \
+  normalmaps/squiggoth_body_normal.nmap \
+  --rsh "$RSHDIR/squiggoth_body.rsh" \
+  --tex squiggoth_body
+  
+python3 ModTools/DLLinjection/tools/prep_normalmap.py normalmaps/squiggoth_body_normal.nmap --set-crc 0x548db4d1
+  
+  
+RSHDIR="/home/edmund/.steam/steam/steamapps/compatdata/3556750/pfx/drive_c/users/steamuser/AppData/Roaming/Relic Entertainment/Dawn of War/Mods/DowXP/Mod/Data/Art/EBPs/races/orks/texture_share"
+TGADIR="/home/edmund/.steam/steam/steamapps/compatdata/3556750/pfx/drive_c/users/steamuser/AppData/Roaming/Relic Entertainment/Dawn of War/Mods/TTRU_mod/DataSrc/TTRU_mod/Art/EBPs/Races/orks/texture_share"
+
+python3 ModTools/DLLinjection/tools/prep_normalmap.py "$TGADIR/ard_boyz_normal.tga" \
+  normalmaps/ard_boyz_normal.nmap --flip-v \
+  --rsh "$RSHDIR/ard_boyz.rsh" \
+  --tex ard_boyz
+

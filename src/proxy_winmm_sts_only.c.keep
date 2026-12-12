@@ -1,0 +1,317 @@
+/* proxy_winmm.c — capture the real D3D9 device and hook
+ * IDirect3DDevice9::SetTextureStageState (vtable slot 67).
+ *
+ * Why this version exists
+ * -----------------------
+ * Patching the IDirect3D9(Ex) *vtable* entries for CreateDevice (16) and
+ * CreateDeviceEx (20) did not fire: the game rendered a full skirmish while
+ * the proxy log stopped at "patched vt[20]". The factory object the renderer
+ * actually uses is created before the vtable patch lands (spDx9 caches it at
+ * [renderer+0x20]), and spDx9 calls CreateDevice through it anyway.
+ *
+ * So instead of touching a vtable at all, we inline-hook the *implementations*
+ * of CreateDevice / CreateDeviceEx inside d3d9.dll. The addresses are taken at
+ * runtime from a probe factory's vtable, so this works for any d3d9 build
+ * (Wine builtin, DXVK, native) without hardcoded RVAs. A call from any thread,
+ * through any object or cached function pointer, lands in our detour.
+ *
+ * Verified facts (official d3d9.h):
+ *   IDirect3D9::CreateDevice        = slot 16
+ *   IDirect3D9Ex::CreateDeviceEx    = slot 20
+ *   IDirect3DDevice9::SetTextureStageState = slot 67
+ *
+ * Wine's CreateDevice/CreateDeviceEx both start with the hot-patch nop
+ *   48 8d a4 24 00 00 00 00   lea rsp,[rsp+0]
+ * which we replace with a 5-byte relative jump; the trampoline replays the
+ * original lea and jumps back to target+8. Nothing else is overwritten.
+ *
+ * W40k.exe statically imports WINMM.dll, so this proxy is loaded before any
+ * game code runs; the init thread gets ~5 s of head start before spDx9
+ * initialises the renderer.
+ */
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdarg.h>
+#include <stdint.h>
+
+#define LOGNAME "proxy_winmm_loaded.txt"
+#define D3D_SDK_VERSION_32 32
+
+/* ------------------------------------------------------------------ logging */
+
+static void log_path(char *path, size_t n)
+{
+    char exe[MAX_PATH];
+    DWORD len = GetModuleFileNameA(NULL, exe, MAX_PATH);
+    if (len && len < MAX_PATH) {
+        char *s = strrchr(exe, '\\');
+        if (s) { *s = '\0'; snprintf(path, n, "%s\\%s", exe, LOGNAME); return; }
+    }
+    snprintf(path, n, "%s", LOGNAME);
+}
+
+static void write_log(const char *content)
+{
+    char path[MAX_PATH];
+    log_path(path, sizeof(path));
+    HANDLE hf = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf != INVALID_HANDLE_VALUE) {
+        DWORD w;
+        WriteFile(hf, content, (DWORD)strlen(content), &w, NULL);
+        CloseHandle(hf);
+    }
+}
+
+static void plog(const char *fmt, ...)
+{
+    char b[768];
+    int n = snprintf(b, sizeof(b), "[%lu] ", (unsigned long)GetTickCount());
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b + n, sizeof(b) - n, fmt, ap);
+    va_end(ap);
+    char path[MAX_PATH];
+    log_path(path, sizeof(path));
+    HANDLE hf = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL,
+                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf != INVALID_HANDLE_VALUE) {
+        DWORD w;
+        WriteFile(hf, b, (DWORD)strlen(b), &w, NULL);
+        CloseHandle(hf);
+    }
+}
+
+/* ------------------------------------------------------------ d3d9 range */
+
+static unsigned char *g_d3d9_base = NULL;
+static DWORD          g_d3d9_size = 0;
+
+static void cache_d3d9(HMODULE m)
+{
+    unsigned char *b = (unsigned char*)m;
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER*)b;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS*)(b + dos->e_lfanew);
+    g_d3d9_base = b;
+    g_d3d9_size = nt->OptionalHeader.SizeOfImage;
+}
+
+static int in_d3d9(const void *p)
+{
+    return g_d3d9_base && (const unsigned char*)p >= g_d3d9_base &&
+           (const unsigned char*)p < g_d3d9_base + g_d3d9_size;
+}
+
+/* --------------------------------------------------------- inline hooks */
+
+typedef HRESULT (WINAPI *cd_fn)(void*, UINT, DWORD, HWND, DWORD, void*, void**);
+typedef HRESULT (WINAPI *cdex_fn)(void*, UINT, DWORD, HWND, DWORD, void*, void*, void**);
+
+static cd_fn   g_real_cd;
+static cdex_fn g_real_cdex;
+static volatile LONG g_cd_hits, g_cdex_hits;
+
+static void *install_inline(void *target, void *detour, const char *tag)
+{
+    static const unsigned char lea_rsp[8] = {0x48,0x8d,0xa4,0x24,0,0,0,0};
+    unsigned char *p = (unsigned char*)target;
+
+    if (!p || !in_d3d9(p)) {
+        plog("inline %s: target %p not in d3d9 - skipped\n", tag, p);
+        return NULL;
+    }
+    if (memcmp(p, lea_rsp, 8) != 0) {
+        plog("inline %s: unexpected prologue at %p (%02x %02x %02x %02x %02x %02x %02x %02x) - skipped\n",
+             tag, p, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+        return NULL;
+    }
+    int64_t delta = (int64_t)((unsigned char*)detour - (p + 5));
+    if (delta < INT32_MIN || delta > INT32_MAX) {
+        plog("inline %s: detour %p out of rel32 range from %p - skipped\n", tag, detour, p);
+        return NULL;
+    }
+    unsigned char *t = (unsigned char*)VirtualAlloc(NULL, 64,
+                        MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!t) { plog("inline %s: VirtualAlloc failed\n", tag); return NULL; }
+
+    memcpy(t, lea_rsp, 8);                       /* replay original prologue   */
+    t[8]  = 0x48; t[9] = 0xB8;                   /* mov rax, imm64             */
+    *(void**)(t + 10) = (void*)(p + 8);          /*   -> target+8              */
+    t[18] = 0xFF; t[19] = 0xE0;                  /* jmp rax                    */
+
+    DWORD op;
+    if (!VirtualProtect(p, 8, PAGE_EXECUTE_READWRITE, &op)) {
+        plog("inline %s: VirtualProtect failed (%lu)\n", tag, (unsigned long)GetLastError());
+        VirtualFree(t, 0, MEM_RELEASE);
+        return NULL;
+    }
+    p[0] = 0xE9;
+    *(int32_t*)(p + 1) = (int32_t)delta;
+    p[5] = p[6] = p[7] = 0x90;
+    VirtualProtect(p, 8, op, &op);
+    FlushInstructionCache(GetCurrentProcess(), p, 8);
+
+    plog("inline %s: hooked rva 0x%lx (%p) -> detour %p, trampoline %p\n",
+         tag, (unsigned long)(p - g_d3d9_base), p, detour, t);
+    return t;
+}
+
+/* ------------------------------------------- device capture / STS hook */
+
+#define MAXDEV 8
+static void  *g_dev[MAXDEV];
+static void  *g_dev_orig_sts[MAXDEV];
+static int    g_ndev = 0;
+static volatile LONG g_sts_hits = 0;
+
+static HRESULT WINAPI HookedSTS(void *s, DWORD a, DWORD b, DWORD c)
+{
+    LONG n = InterlockedIncrement(&g_sts_hits);
+    if (n <= 40 || (n % 2000) == 0)
+        plog("SetTextureStageState #%ld: dev=%p stage=%lu type=%lu value=0x%lx\n",
+             n, s, (unsigned long)a, (unsigned long)b, (unsigned long)c);
+    for (int i = 0; i < g_ndev; i++) {
+        if (g_dev[i] == s) {
+            typedef HRESULT (WINAPI *f)(void*,DWORD,DWORD,DWORD);
+            return ((f)g_dev_orig_sts[i])(s, a, b, c);
+        }
+    }
+    return 0;
+}
+
+static void OnDeviceCaptured(const char *how, void *dev)
+{
+    if (!dev) { plog("%s: device is NULL\n", how); return; }
+    plog("%s: DEVICE=%p\n", how, dev);
+    void **vt = *(void***)dev;
+    plog("  device vtable=%p (rva 0x%lx)\n", vt,
+         in_d3d9(vt) ? (unsigned long)((unsigned char*)vt - g_d3d9_base) : 0UL);
+    if (!in_d3d9(vt)) { plog("  vtable not in d3d9 range - not hooking\n"); return; }
+    for (int i = 0; i < g_ndev; i++)
+        if (g_dev[i] == dev) { plog("  device already known\n"); return; }
+    if (g_ndev >= MAXDEV) { plog("  device table full\n"); return; }
+
+    void **slot = &vt[67];
+    DWORD op;
+    if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &op)) {
+        void *orig = slot[0];
+        if (orig != (void*)HookedSTS) {
+            g_dev[g_ndev] = dev;
+            g_dev_orig_sts[g_ndev] = orig;
+            slot[0] = (void*)HookedSTS;
+            VirtualProtect(slot, sizeof(void*), op, &op);
+            FlushInstructionCache(GetCurrentProcess(), slot, sizeof(void*));
+            plog("  hooked vtable[67] SetTextureStageState orig=%p\n", orig);
+            g_ndev++;
+        }
+    } else {
+        plog("  VirtualProtect(device vt[67]) failed\n");
+    }
+}
+
+/* ------------------------------------------------------------- detours */
+
+static HRESULT WINAPI Detour_CreateDevice(void *self, UINT adapter, DWORD devtype,
+                                          HWND hwnd, DWORD flags, void *pp,
+                                          void **out)
+{
+    InterlockedIncrement(&g_cd_hits);
+    plog("CreateDevice ENTER self=%p adapter=%u type=%lu flags=0x%lx out=%p\n",
+         self, adapter, (unsigned long)devtype, (unsigned long)flags, out);
+    if (!g_real_cd) { plog("CreateDevice: no trampoline!\n"); return (HRESULT)0x8876086C; }
+    HRESULT hr = g_real_cd(self, adapter, devtype, hwnd, flags, pp, out);
+    plog("CreateDevice EXIT hr=0x%lx device=%p\n",
+         (unsigned long)hr, (SUCCEEDED(hr) && out) ? *out : NULL);
+    if (SUCCEEDED(hr) && out && *out) OnDeviceCaptured("CreateDevice", *out);
+    return hr;
+}
+
+static HRESULT WINAPI Detour_CreateDeviceEx(void *self, UINT adapter, DWORD devtype,
+                                            HWND hwnd, DWORD flags, void *pp,
+                                            void *mode, void **out)
+{
+    InterlockedIncrement(&g_cdex_hits);
+    plog("CreateDeviceEx ENTER self=%p adapter=%u type=%lu flags=0x%lx out=%p\n",
+         self, adapter, (unsigned long)devtype, (unsigned long)flags, out);
+    if (!g_real_cdex) { plog("CreateDeviceEx: no trampoline!\n"); return (HRESULT)0x8876086C; }
+    HRESULT hr = g_real_cdex(self, adapter, devtype, hwnd, flags, pp, mode, out);
+    plog("CreateDeviceEx EXIT hr=0x%lx device=%p\n",
+         (unsigned long)hr, (SUCCEEDED(hr) && out) ? *out : NULL);
+    if (SUCCEEDED(hr) && out && *out) OnDeviceCaptured("CreateDeviceEx", *out);
+    return hr;
+}
+
+/* --------------------------------------------------------- init thread */
+
+static FARPROC (WINAPI *real_GetProcAddress)(HMODULE, LPCSTR);
+
+static DWORD WINAPI InitThread(LPVOID param)
+{
+    (void)param;
+    Sleep(50);
+
+    int already = GetModuleHandleA("d3d9.dll") != NULL;
+    HMODULE d3d = GetModuleHandleA("d3d9.dll");
+    if (!d3d) d3d = LoadLibraryA("d3d9.dll");
+    plog("init: d3d9=%p (already loaded=%d)\n", d3d, already);
+    if (!d3d) return 0;
+    cache_d3d9(d3d);
+
+    typedef void *(WINAPI *create9_fn)(UINT);
+    create9_fn create9 = (create9_fn)real_GetProcAddress(d3d, "Direct3DCreate9");
+    plog("init: Direct3DCreate9=%p base=%p size=%lu\n",
+         create9, g_d3d9_base, (unsigned long)g_d3d9_size);
+    if (!create9) return 0;
+
+    /* Probe factory: its vtable gives the real implementations. Retry a few
+       times in case d3d9/wined3d is not ready that early. */
+    typedef ULONG (WINAPI *rel_fn)(void*);
+    for (int attempt = 0; attempt < 25; attempt++) {
+        void *fac = create9(D3D_SDK_VERSION_32);
+        plog("init: probe factory=%p (attempt %d)\n", fac, attempt);
+        if (fac) {
+            void **vt = *(void***)fac;
+            plog("init: factory vtable=%p vt[16]=%p vt[20]=%p\n", vt, vt[16], vt[20]);
+            if (!g_real_cd)
+                g_real_cd = (cd_fn)install_inline(vt[16], (void*)Detour_CreateDevice, "CreateDevice");
+            if (!g_real_cdex)
+                g_real_cdex = (cdex_fn)install_inline(vt[20], (void*)Detour_CreateDeviceEx, "CreateDeviceEx");
+            ((rel_fn)vt[2])(fac);
+            if (g_real_cd && g_real_cdex) break;
+        }
+        Sleep(200);
+    }
+    if (!g_real_cd && !g_real_cdex)
+        plog("init: WARNING no inline hooks installed\n");
+    return 0;
+}
+
+static DWORD WINAPI HeartbeatThread(LPVOID param)
+{
+    (void)param;
+    for (int i = 0; i < 24; i++) {
+        Sleep(5000);
+        plog("heartbeat %d: CreateDevice=%ld CreateDeviceEx=%ld STS=%ld devices=%d\n",
+             i, g_cd_hits, g_cdex_hits, g_sts_hits, g_ndev);
+    }
+    return 0;
+}
+
+BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
+{
+    (void)reserved;
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(hinst);
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        real_GetProcAddress =
+            (FARPROC (WINAPI *)(HMODULE, LPCSTR))GetProcAddress(k32, "GetProcAddress");
+        write_log("proxy_winmm.dll loaded OK (inline-hook build)\n");
+        HANDLE h = CreateThread(NULL, 0, InitThread, NULL, 0, NULL);
+        if (h) CloseHandle(h);
+        h = CreateThread(NULL, 0, HeartbeatThread, NULL, 0, NULL);
+        if (h) CloseHandle(h);
+    }
+    return TRUE;
+}

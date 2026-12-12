@@ -1,0 +1,11 @@
+x86_64-w64-mingw32-gcc -shared \
+    -O2 -Wall -Wextra \
+    -Wno-unused-parameter \
+    -Wno-cast-function-type \
+    -Wno-format-truncation \
+    -o /tmp/opencode/winmm_inject_vXX.dll \
+    src/proxy_winmm_inject.c \
+    src/winmm_proxy.def \
+    -Wl,--out-implib,/tmp/opencode/libwinmm_injXX.a \
+    -lkernel32 -lm
+cp /tmp/opencode/winmm_inject_vXX.dll "/home/edmund/.local/share/Steam/steamapps/common/Dawn of War Definitive Edition/winmm.dll"
