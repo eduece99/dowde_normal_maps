@@ -9,6 +9,26 @@ engine's fixed-function material pipeline.
 (authoring a `dot3` blend-tree shader the engine already supports) or by
 hooking spDx9.dll's tree→stage compiler at runtime.
 
+
+## Usage in Dawn of War: Definitive Edition
+
+Ensure these files are in the base directory of your dawn of war DE installation:
+
+| Path | Purpose |
+|---|---|
+| `winmm.dll` | DLL file which performs the texture injection |
+| `normalmap_test.txt` | configuration file which the above dll file reads to configure the way normal maps are injected |
+| `.normalmaps/` | normal maps go here |
+
+normal map files can be prepared from a .tga file which you have generated prior.  a python script has been included which can be executed to create the .nmap file necessary to match your texture
+
+python3 prep_normalmap.py INPUT OUTPUT.nmap --rsh chaos_bike.rsh --tex chaos_bike
+
+INPUT = .tga file normal map
+OUTPUT = name (not path) of output .nmap file
+--rsh = path to .rsh file which the game uses.  Can also use .rtx and .wtp files with this argument.
+--tex = the name of the texture (usually same as the file, minus the extension)
+
 ## Layout
 
 | Path | Purpose |
