@@ -1,8 +1,8 @@
 mode=5
 worldlight=0
 light=0.4,-0.5,0.77
-normal_ambient=0.15
-normal_gain=1.7
+normal_ambient=0.35
+normal_gain=2.0
 normal_mips=1
 strict_fvf=1
 allow_alpha=0
@@ -10,5 +10,13 @@ disable_hooks=0
 minimal_hooks=1
 draw_hooks_only=0
 normal_format=dxt5
-hook_stats=0
 log=0
+profile=0
+scan_stages=8
+chain=2
+# --- v44: normal-map mip selection (defaults shown; uncomment to tune) ---
+# D3D picks the mip level automatically; negative bias keeps more detail at
+# distance, maxmip=0 forces mip 0 everywhere (sharpest, may shimmer).
+#normal_lod_bias=-1.0
+#normal_maxmip=0
+

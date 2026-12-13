@@ -72,12 +72,17 @@ light=0.4,-0.5,0.77
 normal_ambient=0.15
 normal_gain=1.7
 normal_mips=1
+normal_lod_bias=0
+normal_maxmip=-1
 strict_fvf=1
 allow_alpha=0
 disable_hooks=0
 minimal_hooks=1
 draw_hooks_only=0
 normal_format=dxt5
+scan_stages=4
+profile=0
+chain=2
 log=0
 ```
 
@@ -89,15 +94,20 @@ Common keys (see `read_config()` in `src/proxy_winmm_inject.c` for the full set)
 | `normal_dir` | Directory scanned for `*.nmap` (default `normalmaps`). Set empty to disable scan. |
 | `normal_file` | Explicit `.nmap` file(s) (comma/space separated). Scanned dir files are also loaded. |
 | `normal_hash` | Manual CRC(s) for v1/manual mapping cases (comma/space separated). |
-| `normal_mips` | `1` generates mipmaps on upload (default). |
+| `normal_mips` | `1` generates mipmaps on upload (default). `0` = single level: the normal map is always sampled at full resolution (maximum detail, can shimmer at distance). |
+| `normal_lod_bias` | Floats, default `0`. Biases mip selection for the normal-map stage only (`D3DTSS_MIPMAPLODBIAS`): negative values keep finer mips at distance (−0.5…−2 are the useful range), positive values smooth it out. Requires `normal_mips=1` to do anything. |
+| `normal_maxmip` | Default `-1` = leave the stage's mip cap alone. `0` = clamp to mip 0 (sharpest possible, ignores distance); `1`/`2` cap the blur to that level. Applied with `D3DTSS_MAXMIPLEVEL`. |
 | `normal_format` | Upload format: `bgra8`/`a8r8g8b8` (default quality), `dxt1`/`bc1`, `dxt5`/`bc3`. `bc5`/`ati2` falls back to `dxt5` (fixed-function DOT3 needs RGB). |
 | `worldlight` | `0` object-space/headlamp-style (recommended with minimal hooks); `1` uses world transform (requires transform hook / not compatible with `minimal_hooks`/`draw_hooks_only`). |
 | `light` | Light direction vector (`x,y,z`) used for DOT3. |
 | `normal_ambient` / `normal_gain` | Lighting/tint tuning for the DOT3 result. |
 | `strict_fvf` | `1` only inject likely unit/terrain draws (XYZ|NORMAL|TEX). Set `0` only for diagnosis. |
 | `allow_alpha` | `1` allows alpha-blended draws (can be slower / unintended). |
-| `minimal_hooks` | `1` installs only hooks needed for injection (default). |
-| `draw_hooks_only` | `1` experimental: hook only Present+Draw* and query device state (slower, but useful for debugging). Forces `worldlight=0`. |
+| `minimal_hooks` | `1` (default) installs only the hooks the injection needs: Present, SetRenderState, SetTexture, SetTextureStageState, SetFVF, Draw*. The Set* hooks keep the state cache live and re-apply stage 6/7 while injected (required for the normal map to persist). |
+| `draw_hooks_only` | `1` experimental: only Present+Draw*, state is read back with `Get*` each draw. **Normal maps do not persist in this mode** (engine stage 6/7 writes are not remapped); it exists for hook-overhead experiments and is slower. Forces `worldlight=0`. |
+| `scan_stages` | How many texture stages (from 0) are scanned for diffuse CRCs: `4` (default) covers the usual 0-3; raise to `8` if a target binds its diffuse later. |
+| `profile` | `1` enables the hot-path profiler: per-10s line in `proxy_profile.txt` (time spent scanning/refreshing/applying/removing/CRC, plus the four state hooks and the draw hook, memo hit/miss, CRC readbacks, cumulative FPS per mode). Works with `log=0`; leave `0` for normal play. |
+| `chain` | `2` (default) two texture stages: DOT3 at stage 6 into the temp register, MODULATE2X at stage 7. `1` = single stage (DOT3 only): much cheaper pixel work, but the surface shows only the light term (no diffuse colour). Diagnostic knob for measuring pipeline cost. |
 | `disable_hooks` | `1` loads proxy but disables D3D hooks (debug/safety). |
 | `log` | `1` enables `proxy_winmm_loaded.txt` logging. |
 
@@ -157,7 +167,11 @@ Typical workflow for a new asset:
 
 - **No visible change**: confirm `winmm.dll` is in the game root and a fresh session was launched; set `log=1` temporarily and check `proxy_winmm_loaded.txt` for the `proxy_winmm.dll loaded OK` banner and config line.
 - **No match for a specific unit**: the bound runtime CRC may differ from the source file CRC (team colour/WTP/RTX variants). Use `find_texture_crcs.py` and a `.crcs` sidecar.
-- **Slow / unstable**: use `mode=0` as baseline; prefer `minimal_hooks=1`, `draw_hooks_only=0`, `strict_fvf=1`, `allow_alpha=0`, `log=0`. `draw_hooks_only=1` is experimental.
+- **Slow / unstable**: use `mode=0` as baseline; prefer `minimal_hooks=1`, `draw_hooks_only=0`, `strict_fvf=1`, `allow_alpha=0`, `log=0`.
+- **Measuring**: set `profile=1` (works with `log=0`) and read `proxy_profile.txt`. Each line covers the last ~10 s: `scan` = material decision work (memo miss), `refresh` = `Get*` refresh (draw-only mode only), `apply`/`remove` = stage 6/7 state changes, `crc` = texture readbacks (LockRect + CRC32), `draw`/`sts`/`tex`/`rs`/`fvf` = time inside our hook bodies, `memo[hit/miss]` = decision reuse, `sts6` = stage 6/7 state calls remapped while injected. The line ends with `fps[...]`: cumulative average FPS per mode, so pressing F9 through 0-5 in one session gives a comparable table. The window title also shows the current FPS.
+- **Normal effect fades with distance?** Nothing in the proxy sets a distance threshold; D3D9 picks the mip level from the pixel footprint. With `normal_mips=1` distant surfaces sample a blurred normal map (the mips are box-filtered *and renormalised*, so the lighting stays correct but micro-detail goes). Fixes: `normal_mips=0` (no mips at all, sharpest), or `normal_lod_bias=-1` / `normal_maxmip=0|1` to bias or clamp the level. Also check `scan_stages=8`: with `4`, a material whose diffuse binds on stage 4-7 gets no normal map at all.
+- **Never call user32 from the draw path.** `GetAsyncKeyState` is a wineserver round trip (~70 µs) under Wine; polling it per draw cost ~206 µs/draw (the entire frame budget: 8.6 s of every 10 s at 11 fps). All hotkeys are polled from `Present` (~120 ms gate) only, so the draw hook is pure arithmetic.
+- If `scan`/`draw`/`sts`... are all tiny but mode 5 is still slow, the proxy is not the bottleneck: the cost is the extra texture stage in the D3D9 pipeline (heavy under Wine/wined3d, which emulates fixed-function multitexturing with generated shaders). Try `chain=1` to confirm: if FPS recovers with the single-stage chain, the second (MODULATE2X/temp-register) stage is the cost.
 - **Normal map looks dark/inverted**: adjust `worldlight`, `normal_gain`, `normal_ambient`, and regenerate with `--flip-g` / `--flip-v` if needed.
 
 ## Layout

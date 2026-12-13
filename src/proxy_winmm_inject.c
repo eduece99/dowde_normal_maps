@@ -39,6 +39,7 @@
 
 #define NSTAGE   8
 #define NSTS     33            /* D3DTEXTURESTAGESTATETYPE 1..32           */
+/* (stage scan width is runtime: g_scan_stages, config scan_stages=N) */
 #define NRS      224           /* D3DRENDERSTATETYPE 0..223                */
 #define NTEXCAT  4096          /* texture catalogue size                   */
 #define NSIG     4096          /* distinct material states we remember     */
@@ -48,6 +49,10 @@
 static CRITICAL_SECTION g_loglock;
 static int g_loglock_ready = 0;
 static int g_log_enabled = 1; /* normalmap_test.txt: log=0 disables file logging */
+
+/* Gate hot-path stat counters when no diagnostics are enabled. */
+#define STAT_INC(ctr) do { if (g_trace || g_log_enabled || g_hashlog) InterlockedIncrement(&(ctr)); } while(0)
+#define STAT_ADD(ctr, val) do { if (g_trace || g_log_enabled || g_hashlog) InterlockedExchangeAdd(&(ctr), (val)); } while(0)
 
 static void log_path(char *path, size_t n)
 {
@@ -247,6 +252,47 @@ static DWORD g_fvf_seen[64];   static int g_nfvf = 0;
 static void *g_vs_seen[16];    static int g_nvs = 0;
 static void *g_ps_seen[16];    static int g_nps = 0;
 
+/* ---- optional hot-path profiler (profile=1) ---------------------------
+ * RDTSC around the mode-5 decision/apply work.  Totals are appended to
+ * proxy_profile.txt every heartbeat, so a session can be measured without
+ * turning file logging on (log=0 keeps the normal fast path untouched).
+ * Zero cost when profile=0. */
+enum { PROF_SCAN, PROF_REFRESH, PROF_APPLY, PROF_REMOVE, PROF_CRC,
+       PROF_DRAW, PROF_STS, PROF_TEX, PROF_RS, PROF_FVF, PROF_NB };
+static int g_profile = 0;
+static unsigned long long g_tsc_hz = 3000000000ULL;
+static unsigned long long g_prof_ticks[PROF_NB];
+static long g_prof_calls[PROF_NB];
+static long g_prof_draws, g_prof_memo_hit, g_prof_memo_miss, g_prof_picks;
+static long g_prof_crc_calls, g_prof_crc_computes, g_prof_sts6;
+static const char *g_prof_name[PROF_NB] = { "scan", "refresh", "apply", "remove", "crc",
+                                            "draw", "sts", "tex", "rs", "fvf" };
+
+/* ---- frame rate accounting (always on; a few ops per presented frame) --
+ * The proxy measures FPS itself so mode comparisons do not depend on an
+ * external tool.  Frames are attributed to the mode active during the
+ * interval, so F9 through 0..5 in one session yields an FPS table. */
+#define NMODEFPS 6
+static volatile LONG g_frames = 0;
+static unsigned long long g_fps_frames[NMODEFPS], g_fps_ms[NMODEFPS];
+static double g_fps_last = 0.0;
+
+static unsigned long long prof_now(void)
+{
+    unsigned lo, hi;
+    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((unsigned long long)hi << 32) | lo;
+}
+static unsigned long long prof_begin(void) { return g_profile ? prof_now() : 0; }
+static void prof_end(int i, unsigned long long t0)
+{
+    if (!t0) return;
+    g_prof_ticks[i] += prof_now() - t0;
+    g_prof_calls[i]++;
+}
+
+#define PROTO_VER "v44"   /* shown in the banner, the window title and PROF lines */
+
 /* ---------------------------------------------------------------- naming */
 
 static const char *d3dtop_name(DWORD v)
@@ -364,7 +410,7 @@ static void texcat_note(void *p)
         if (k == 63) return;                      /* set saturated: give up    */
     }
 
-    if (g_ntexcat >= NTEXCAT) { InterlockedIncrement(&g_texcat_full); return; }
+    if (g_ntexcat >= NTEXCAT) { STAT_INC(g_texcat_full); return; }
     int n = g_ntexcat++;
     g_texcat[n].p = p;
     tex_desc(p, &g_texcat[n].type, &g_texcat[n].fmt, &g_texcat[n].w, &g_texcat[n].h,
@@ -461,6 +507,7 @@ static DWORD texinfo_crc(texinfo_t *t)
     }
     t->have_crc = 1;
     t->crc = 0;
+    if (g_profile) g_prof_crc_calls++;
 
     size_t sz = mip0_size(t->fmt, t->w, t->h);
     if (!sz) return 0;
@@ -487,6 +534,8 @@ static DWORD texinfo_crc(texinfo_t *t)
         }
         return 0;
     }
+    if (g_profile) g_prof_crc_computes++;
+    unsigned long long _pcrc = prof_begin();
     /* Hash the texel data, skipping any row padding the driver added.  Wine's
      * LockRect pitch for compressed textures is not always the tightly packed
      * size, and hashing the padding would stop runtime CRCs from matching the
@@ -503,6 +552,7 @@ static DWORD texinfo_crc(texinfo_t *t)
         t->crc = crc32_update(0, (const unsigned char*)lr.bits, sz);
     }
     ((ul_fn)vt[20])(t->p, 0);
+    prof_end(PROF_CRC, _pcrc);
     if (g_hashlog && !t->logged) {
         t->logged = 1;
         char f[32];
@@ -533,7 +583,7 @@ static void dump_tex_dds(texinfo_t *t)
     if (!dxt && !rgb) return;
     if (dxt && (t->w < 256 || t->h < 256)) return;
     if (rgb && (t->w < 512 || t->h < 512)) return;
-    if (InterlockedIncrement(&g_ndumps) > 200) return;
+    if (InterlockedIncrement(&g_ndumps) > 200) return; /* keep cap even when stats disabled */
     t->dumped = 1;
 
     size_t sz = mip0_size(t->fmt, t->w, t->h);
@@ -801,7 +851,7 @@ static void dump_state(int id, DWORD sig, LONG drawcount,
 /* counts per signature: how often does this material get drawn?           */
 static void sig_count_bump(void)
 {
-    if (g_cur_id >= 0) InterlockedIncrement(&g_sig_counts[g_cur_id]);
+    if (g_cur_id >= 0) STAT_INC(g_sig_counts[g_cur_id]);
 }
 
 /* ------------------------------------------------------- device functions */
@@ -817,7 +867,7 @@ static LONG g_stateswaps = 0;
 
 static void note_pre_draw(void)
 {
-    if (g_trace) InterlockedIncrement(&g_draws);
+    if (g_trace) STAT_INC(g_draws);
     if (g_cur_id >= 0) sig_count_bump();
 }
 
@@ -844,9 +894,9 @@ static int sig_intern(DWORD sig)
 
 static void note_draw_begin(DWORD pt, INT v0, UINT primcount)
 {
-    if (!InterlockedExchange(&g_dirty, 0)) return;
-    if (g_trace) InterlockedIncrement(&g_stateswaps);
     if (!g_trace) return;              /* counting only - no state dumps */
+    if (!InterlockedExchange(&g_dirty, 0)) return;
+    STAT_INC(g_stateswaps);
 
     DWORD sig = compute_sig();
     if (sig == g_cur_sig && g_cur_id >= 0) return;
@@ -905,6 +955,9 @@ static void note_draw_begin(DWORD pt, INT v0, UINT primcount)
 #define D3DTSS_ALPHAARG1_     5
 #define D3DTSS_ALPHAARG2_     6
 #define D3DTSS_TEXCOORDINDEX_ 11
+#define D3DTSS_MIPMAPLODBIAS_ 19
+#define D3DTSS_MAXMIPLEVEL_   20
+#define D3DTSS_MIPFILTER_     21
 #define D3DTSS_TTRANSFLAGS_   24
 #define D3DTSS_RESULTARG_     28
 #define D3DTSS_CONSTANT_      32
@@ -927,6 +980,10 @@ static void note_draw_begin(DWORD pt, INT v0, UINT primcount)
 #define TFACTOR_TILT 0xFFBFACE4u
 
 static int g_mode = 1;                 /* 0 off, 1 flat, 2 bump, 3 tag, 4 checker, 5 real */
+static int g_chain = 2;   /* 2 = DOT3 -> TEMP, then MODULATE2X (default)
+                           * 1 = DOT3 only (no stage 7 pass) - cheaper pixel
+                           *     work, surface loses the diffuse texture
+                           *     colour.  Diagnostic for pipeline cost. */
 static HWND g_hwnd = NULL;
 static void update_title(void);
 
@@ -987,11 +1044,16 @@ static float g_light_world[3] = { 0.4f, -0.5f, 0.77f };
 static float g_normal_ambient = 0.25f;         /* lifts dark side: L = normalize(L + ambient*Z) */
 static float g_normal_gain = 1.0f;             /* 1.0 = neutral on flat normal; >1 brightens, <1 darkens (MODULATE2X) */
 static int   g_normal_mips = 1;                /* generate mipmaps for uploaded normal maps */
+/* Mip selection for the normal-map stage only.  D3D9 picks the level from the
+ * screen-space footprint; these bias that choice so distant surfaces keep more
+ * normal detail (the effect otherwise fades into the averaged normal). */
+static float g_normal_lod_bias = 0.0f;         /* negative = sharper (more detail) */
+static int   g_normal_maxmip  = -1;            /* -1 = leave as is, 0 = mip 0 only */
 static int   g_allow_alpha = 0;                /* allow alpha-blended draws (off = faster/safer) */
 static int   g_strict_fvf = 1;                 /* only inject XYZ|NORMAL|TEX draws */
 static int   g_disable_hooks = 0;              /* normalmap_test.txt: disable_hooks=1 loads proxy only, no D3D hooks */
-static int   g_minimal_hooks = 1;              /* only hook what injection needs (skip transform/shader/stateblock/create) */
-static int   g_draw_hooks_only = 0;            /* only hook Present+Draw*; query device state in draw hook */
+static int   g_minimal_hooks = 1;              /* draw-only hooks + Get* state on material change (fast path) */
+static int   g_draw_hooks_only = 0;            /* alias/legacy: also draw-only + Get* state */
 static DWORD g_normal_upload_fmt = 21;         /* D3DFMT_A8R8G8B8 default; or DXT1/DXT5/ATI2 */
 static const char *g_normal_upload_fmt_name = "bgra8";
 #define D3DFMT_DXT1_FOURCC 0x31545844u
@@ -1000,6 +1062,39 @@ static const char *g_normal_upload_fmt_name = "bgra8";
 static DWORD g_tfactor = TFACTOR_FLAT;
 static DWORD g_last_tf = 0xFFFFFFFFu;
 static LONG  g_rej_fvf = 0;
+static int   g_scan_stages = 4;                /* stages scanned for CRC matches (1..8) */
+
+/* ---- material decision memo (per-draw fast path) ----------------------
+ * The engine re-sends material state around every draw, so mode 5 used to
+ * re-scan every bound stage (texinfo_get + CRC compare) on each cache miss.
+ * The decision only depends on the bound stage textures plus a few states,
+ * so memoise it: fingerprint those values once per draw and reuse a table
+ * slot.  Cost per draw: one 64-bit hash + one cache line.  Flushed on any
+ * hotkey (mode/map/selection) change. */
+typedef struct {
+    unsigned long long key;
+    texinfo_t *tgt;
+    int map, stage, want, valid;
+} matmemo_t;
+#define NMEMO 1024
+static matmemo_t g_memo[NMEMO];
+static void memo_flush(void) { memset(g_memo, 0, sizeof(g_memo)); }
+
+static unsigned long long mat_key(void)
+{
+    unsigned long long h = 1469598103934665603ULL;
+    for (int s = 0; s < NSTAGE; s++) {
+        h ^= (unsigned long long)(uintptr_t)g_st.tex[s];
+        h *= 1099511628211ULL;
+    }
+    h ^= (unsigned long long)g_st.fvf;                     h *= 1099511628211ULL;
+    h ^= (unsigned long long)g_st.rs[D3DRS_ALPHABLEND_];   h *= 1099511628211ULL;
+    h ^= (unsigned long long)g_st.sts[7][D3DTSS_COLOROP_]; h *= 1099511628211ULL;
+    h ^= (unsigned long long)(g_mode * 4096 + g_map_active + 2); h *= 1099511628211ULL;
+    h ^= (unsigned long long)(g_sel + 2);
+    return h;
+}
+
 
 static void game_path(char *path, size_t n, const char *name)
 {
@@ -1028,15 +1123,22 @@ static void update_title(void)
     char buf[192];
     if (g_mode == 5) {
         if (g_map_active < 0)
-            snprintf(buf, sizeof(buf), "DoW NormalMap [F9] mode=5 REAL (auto, %d maps)  [F8 map F10 sel F11 dump]", g_nmaps);
+            snprintf(buf, sizeof(buf), "DoW NormalMap " PROTO_VER " [F9] mode=5 REAL (auto, %d maps)  [F8 map F10 sel F11 dump]", g_nmaps);
         else
-            snprintf(buf, sizeof(buf), "DoW NormalMap [F9] mode=5 REAL map=%d/%d %s  [F8 map F10 sel F11 dump]",
+            snprintf(buf, sizeof(buf), "DoW NormalMap " PROTO_VER " [F9] mode=5 REAL map=%d/%d %s  [F8 map F10 sel F11 dump]",
                      g_map_active, g_nmaps, g_normal_file[g_map_active]);
     } else {
-        snprintf(buf, sizeof(buf), "DoW NormalMap [F9] mode=%d %s  [F8 map F10 sel F11 dump]", g_mode, mode_name(g_mode));
+        snprintf(buf, sizeof(buf), "DoW NormalMap " PROTO_VER " [F9] mode=%d %s  [F8 map F10 sel F11 dump]", g_mode, mode_name(g_mode));
     }
     buf[sizeof(buf)-1] = '\0';
-    swt(g_hwnd, buf);
+    if (g_fps_last > 0.0) {
+        char buf2[224];
+        snprintf(buf2, sizeof(buf2), "%s  %.0f fps", buf, g_fps_last);
+        buf2[sizeof(buf2)-1] = '\0';
+        swt(g_hwnd, buf2);
+    } else {
+        swt(g_hwnd, buf);
+    }
 }
 
 static void add_crc_for_map(int map_idx, DWORD crc)
@@ -1180,6 +1282,7 @@ static void read_config(void)
     while (fgets(line, sizeof(line), f)) {
         char *p = line;
         int v;
+        float fv = 0.0f;
         while (*p == ' ' || *p == '\t') p++;
         if (*p == '#' || *p == '\r' || *p == '\n' || *p == '\0') continue;
         if (sscanf(p, "mode = %d", &v) == 1 || sscanf(p, "mode=%d", &v) == 1)
@@ -1198,6 +1301,10 @@ static void read_config(void)
             g_log_enabled = v ? 1 : 0;
         else if (sscanf(p, "normal_mips = %d", &v) == 1 || sscanf(p, "normal_mips=%d", &v) == 1)
             g_normal_mips = v ? 1 : 0;
+        else if (sscanf(p, "normal_lod_bias = %f", &fv) == 1 || sscanf(p, "normal_lod_bias=%f", &fv) == 1)
+            g_normal_lod_bias = (fv < -4.0f) ? -4.0f : (fv > 4.0f ? 4.0f : fv);
+        else if (sscanf(p, "normal_maxmip = %d", &v) == 1 || sscanf(p, "normal_maxmip=%d", &v) == 1)
+            g_normal_maxmip = (v < 0) ? -1 : (v > 12 ? 12 : v);
         else if (sscanf(p, "allow_alpha = %d", &v) == 1 || sscanf(p, "allow_alpha=%d", &v) == 1)
             g_allow_alpha = v ? 1 : 0;
         else if (sscanf(p, "strict_fvf = %d", &v) == 1 || sscanf(p, "strict_fvf=%d", &v) == 1)
@@ -1208,6 +1315,12 @@ static void read_config(void)
             g_minimal_hooks = v ? 1 : 0;
         else if (sscanf(p, "draw_hooks_only = %d", &v) == 1 || sscanf(p, "draw_hooks_only=%d", &v) == 1)
             g_draw_hooks_only = v ? 1 : 0;
+        else if (sscanf(p, "scan_stages = %d", &v) == 1 || sscanf(p, "scan_stages=%d", &v) == 1)
+            g_scan_stages = (v < 1) ? 1 : (v > NSTAGE ? NSTAGE : v);
+        else if (sscanf(p, "profile = %d", &v) == 1 || sscanf(p, "profile=%d", &v) == 1)
+            g_profile = v ? 1 : 0;
+        else if (sscanf(p, "chain = %d", &v) == 1 || sscanf(p, "chain=%d", &v) == 1)
+            g_chain = (v == 1) ? 1 : 2;
         else if (!strncmp(p, "normal_format", 13)) {
             char *q = p + 13;
             while (*q == ' ' || *q == '\t' || *q == '=') q++;
@@ -1309,6 +1422,11 @@ static void read_config(void)
          path, g_mode, g_trace, g_worldlight,
          g_light_world[0], g_light_world[1], g_light_world[2], g_normal_ambient, g_normal_gain,
          g_nmaps, g_ncrc, g_normal_w, g_normal_h, (unsigned long)g_normal_fmt, g_hashlog, g_log_enabled, g_normal_mips, g_allow_alpha, g_strict_fvf);
+    plog("INJECT perf knobs scan_stages=%d profile=%d chain=%d hookset=%s\n", g_scan_stages, g_profile,
+         g_chain, g_draw_hooks_only ? "draw-only(experimental)" : g_minimal_hooks ? "minimal" : "all");
+    if (g_normal_lod_bias != 0.0f || g_normal_maxmip >= 0)
+        plog("INJECT normal-map mip selection: lod_bias=%.2f maxmip=%d (mips=%d)\n",
+             g_normal_lod_bias, g_normal_maxmip, g_normal_mips);
     for (i = 0; i < g_nmaps; i++) {
         int ccount = 0; DWORD first = 0;
         for (int k = 0; k < g_ncrc; k++) if (g_crc_map[k] == i) { if (!ccount) first = g_crc_val[k]; ccount++; }
@@ -1740,6 +1858,7 @@ static void raw_setrs(DWORD state, DWORD value)
 static void remove_injection(void)
 {
     static const DWORD tys[] = { 1, 2, 3, 4, 5, 6, 11, 24, 26, 27, 28, 32 };
+    unsigned long long _prem = prof_begin();
     for (int s = 6; s <= 7; s++) {
         for (unsigned i = 0; i < sizeof(tys)/sizeof(tys[0]); i++)
             raw_sts((DWORD)s, tys[i], g_st.sts[s][tys[i]]);
@@ -1748,6 +1867,7 @@ static void remove_injection(void)
     raw_setrs(D3DRS_TEXTUREFACTOR_, g_st.rs[D3DRS_TEXTUREFACTOR_]);
     g_injected = 0;
     g_inj_map = -1;
+    prof_end(PROF_REMOVE, _prem);
 }
 
 static void install_heavy_hooks(void)
@@ -1785,8 +1905,14 @@ static void remove_heavy_hooks(void)
 
 /* Value the engine *should* have written, given that we currently own stages
  * 6 and 7.  Everything else is passed through untouched. */
+
 static DWORD inj_sts_value(DWORD stage, DWORD type, DWORD orig)
 {
+    if (stage == 7 && g_chain == 1) {
+        /* Single-stage chain: leave stage 7 doing nothing. */
+        if (type == D3DTSS_COLOROP_ || type == D3DTSS_ALPHAOP_) return D3DTOP_DISABLE_;
+        return orig;
+    }
     if (stage == 6) {
         switch (type) {
         case D3DTSS_COLOROP_:       return g_mode == 3 ? D3DTOP_SELECTARG1_ : D3DTOP_DOTPRODUCT3_;
@@ -1796,6 +1922,12 @@ static DWORD inj_sts_value(DWORD stage, DWORD type, DWORD orig)
         case D3DTSS_ALPHAARG1_:     return D3DTA_CURRENT_;
         case D3DTSS_ALPHAARG2_:     return D3DTA_CURRENT_;
         case D3DTSS_TEXCOORDINDEX_: return 0;              /* vertex UV set 0 */
+        case D3DTSS_MIPMAPLODBIAS_: {                      /* negative = sharper */
+            union { float f; DWORD d; } u;
+            u.f = g_normal_lod_bias;
+            return u.d;
+        }
+        case D3DTSS_MAXMIPLEVEL_:   return (g_normal_maxmip >= 0) ? (DWORD)g_normal_maxmip : orig;
         case D3DTSS_TTRANSFLAGS_:   return 0;              /* no projection    */
         case D3DTSS_RESULTARG_:     return D3DTA_TEMP_;
         case D3DTSS_CONSTANT_:      return 0xFFFFFFFFu;
@@ -1886,6 +2018,8 @@ static void *g_pick_tex[8];         /* bound stage textures at cache time */
 static void *g_pick_tgt    = NULL; /* cached target texinfo */
 static int    g_pick_stage = -1;    /* cached target stage */
 static int    g_pick_sel    = -1;   /* F10 selection generation the cache was taken under */
+static int    g_pick_map_active = -999;
+static int    g_pick_ncrc   = -1;
 
 static int pick_cache_valid(void)
 {
@@ -1894,7 +2028,9 @@ static int pick_cache_valid(void)
     if (g_pick_fvf != g_st.fvf) return 0;
     for (int s = 0; s < 8; s++)
         if (g_st.tex[s] != g_pick_tex[s]) return 0;
-    if (g_sel >= 0 && g_pick_sel != g_sel) return 0;   /* F10 override invalidates */
+    if (g_pick_sel != g_sel) return 0;                 /* F10 override invalidates */
+    if (g_pick_map_active != g_map_active) return 0;   /* F8 forced map invalidates */
+    if (g_pick_ncrc != g_ncrc) return 0;
     return 1;
 }
 
@@ -1903,6 +2039,8 @@ static void pick_cache_store(int m, void *t, int st)
     g_pick_map = m; g_pick_mode = 5; g_pick_stage = st; g_pick_tgt = t;
     g_pick_fvf = g_st.fvf;
     g_pick_sel = g_sel;
+    g_pick_map_active = g_map_active;
+    g_pick_ncrc = g_ncrc;
     for (int s = 0; s < 8; s++) g_pick_tex[s] = g_st.tex[s];
 }
 
@@ -1948,7 +2086,7 @@ static int pick_target(void)
     /* Hash every distinct, MANAGED, reasonably sized texture we see bound and
        compare against the configured CRC alias list.  texinfo_crc caches, so
        each texture is only read back once. */
-    for (int s = 0; s < NSTAGE; s++) {
+    for (int s = 0; s < g_scan_stages; s++) {
         void *tex = g_st.tex[s];
         if (!tex) continue;
         texinfo_t *bt = texinfo_get(tex);
@@ -1972,6 +2110,7 @@ static int pick_target(void)
 
 static void apply_injection(void)
 {
+    unsigned long long _papply = prof_begin();
     raw_settex(6, current_normal());
 
     raw_sts(6, D3DTSS_COLOROP_,       inj_sts_value(6, D3DTSS_COLOROP_, 0));
@@ -1980,6 +2119,8 @@ static void apply_injection(void)
     raw_sts(6, D3DTSS_ALPHAOP_,       inj_sts_value(6, D3DTSS_ALPHAOP_, 0));
     raw_sts(6, D3DTSS_TEXCOORDINDEX_, inj_sts_value(6, D3DTSS_TEXCOORDINDEX_, 0));
     raw_sts(6, D3DTSS_TTRANSFLAGS_,   inj_sts_value(6, D3DTSS_TTRANSFLAGS_, 0));
+    raw_sts(6, D3DTSS_MIPMAPLODBIAS_, inj_sts_value(6, D3DTSS_MIPMAPLODBIAS_, 0));
+    raw_sts(6, D3DTSS_MAXMIPLEVEL_,   inj_sts_value(6, D3DTSS_MAXMIPLEVEL_, 0));
     raw_sts(6, D3DTSS_RESULTARG_,     inj_sts_value(6, D3DTSS_RESULTARG_, 0));
 
     raw_sts(7, D3DTSS_COLOROP_,       inj_sts_value(7, D3DTSS_COLOROP_, 0));
@@ -1993,6 +2134,7 @@ static void apply_injection(void)
     raw_setrs(D3DRS_TEXTUREFACTOR_, tfactor_now());
     g_last_tf = tfactor_now();
     g_injected = 1;
+    prof_end(PROF_APPLY, _papply);
 }
 
 /* When a draw does bind a diffuse that has a normal map but we still skip it,
@@ -2002,6 +2144,7 @@ static void note_skip(const char *why)
 {
     static struct { void *tex; const char *why; } seen[16];
     static int nseen = 0;
+    if (!(g_log_enabled || g_trace)) return;
     if (!g_target_tex) return;
     for (int i = 0; i < nseen; i++)
         if (seen[i].tex == g_target_tex && seen[i].why == why) return;
@@ -2027,7 +2170,7 @@ static int want_injection(void)
          * This keeps the chaos-bike fix (diffuse bound on later stages) while
          * avoiding injection into every textured opaque draw. */
         int mapped = 0;
-        for (int s = 0; s < NSTAGE; s++) {
+        for (int s = 0; s < g_scan_stages; s++) {
             void *tex = g_st.tex[s];
             if (!tex) continue;
             texinfo_t *bt = texinfo_get(tex);
@@ -2088,12 +2231,19 @@ static void poll_mode_key(void)
 {
     static DWORD last = 0;
     DWORD now = GetTickCount();
-    if (now - last < 400) return;
+    if (now - last < 120) return;
+    last = now;                      /* gate on the poll, not on the press */
     if (!(GetAsyncKeyState(VK_F9) & 0x8000)) return;
-    last = now;
     g_mode = (g_mode + 1) % 6;
     inj_cache_invalidate();
-    InterlockedIncrement(&g_mode_toggles);
+    /* Restart this mode's FPS average so the report compares like with like
+     * (e.g. mode 0 in a battle vs mode 5 in a battle, not a menu sample). */
+    {
+        int m = (g_mode >= 0 && g_mode < NMODEFPS) ? g_mode : 0;
+        g_fps_frames[m] = 0;
+        g_fps_ms[m] = 0;
+    }
+    STAT_INC(g_mode_toggles);
     plog("INJECT MODE -> %d (%s) injected=%d draws=%ld applied=%ld\n", g_mode,
          g_mode == 0 ? "off" : g_mode == 1 ? "flat" : g_mode == 2 ? "bump" :
          g_mode == 3 ? "tag-colour" : g_mode == 4 ? "checker" : "real",
@@ -2102,7 +2252,7 @@ static void poll_mode_key(void)
     if (g_mode == 3) dump_cand_report();   /* colour legend for tag mode */
     g_tfactor = compute_tfactor();
     if (g_mode == 0) {
-        if (g_injected) { remove_injection(); InterlockedIncrement(&g_removed); }
+        if (g_injected) { remove_injection(); STAT_INC(g_removed); }
     } else if (g_injected) {              /* re-issue stage state for the new mode */
         apply_injection();
         g_inj_map = -2;
@@ -2116,14 +2266,14 @@ static void poll_select_key(void)
 {
     static DWORD last = 0;
     DWORD now = GetTickCount();
-    if (now - last < 400) return;
-    if (!(GetAsyncKeyState(VK_F10) & 0x8000)) return;
+    if (now - last < 120) return;
     last = now;
+    if (!(GetAsyncKeyState(VK_F10) & 0x8000)) return;
     if (g_ncand == 0) { plog("SEL no candidates yet\n"); return; }
     g_sel++;
     if (g_sel >= g_ncand) g_sel = -1;
     inj_cache_invalidate();
-    InterlockedIncrement(&g_sel_toggles);
+    STAT_INC(g_sel_toggles);
     if (g_sel < 0) {
         plog("SEL all (%d candidates)\n", g_ncand);
     } else {
@@ -2143,9 +2293,9 @@ static void poll_map_key(void)
 {
     static DWORD last = 0;
     DWORD now = GetTickCount();
-    if (now - last < 400) return;
-    if (!(GetAsyncKeyState(VK_F8) & 0x8000)) return;
+    if (now - last < 120) return;
     last = now;
+    if (!(GetAsyncKeyState(VK_F8) & 0x8000)) return;
     g_map_active++;
     if (g_map_active >= g_nmaps) g_map_active = -1;
     inj_cache_invalidate();
@@ -2257,65 +2407,33 @@ static void poll_report_key(void)
 {
     static DWORD last = 0;
     DWORD now = GetTickCount();
-    if (now - last < 400) return;
-    if (!(GetAsyncKeyState(VK_F11) & 0x8000)) return;
+    if (now - last < 120) return;
     last = now;
+    if (!(GetAsyncKeyState(VK_F11) & 0x8000)) return;
+    if (!(g_log_enabled || g_trace)) {
+        /* F11 dumps are debug-only (CRC scans + DDS writes + report formatting). */
+        return;
+    }
     dump_all_textures();
     dump_draw_report();
 }
 
 
-/* Per-material injection decision cache.  Avoids rescanning bound textures /
- * CRCs on every draw; invalidated when mode/selection/map or bound stage
- * textures/FVF change.  TFActor (world-light) is still refreshed while injected. */
-static int   g_inj_cache_valid = 0;
-static int   g_inj_cache_mode = -1;
-static int   g_inj_cache_sel = -999;
-static int   g_inj_cache_map_active = -999;
-static int   g_inj_cache_ncrc = -1;
-static DWORD g_inj_cache_fvf = 0;
-static void *g_inj_cache_tex[NSTAGE];
-static int   g_inj_cache_want = 0;
-static int   g_inj_cache_tmap = -1;
-static texinfo_t *g_inj_cache_target = NULL;
-static int   g_inj_cache_stage = -1;
-
+/* The per-material decision now lives in the memo table (g_memo/mat_key).
+ * This hook is kept for the hotkey paths: any mode/map/selection change must
+ * drop every memoised decision. */
 static void inj_cache_invalidate(void)
 {
-    g_inj_cache_valid = 0;
+    memo_flush();
 }
 
-static int inj_cache_match(void)
+static void refresh_state_from_device(int full)
 {
-    if (!g_inj_cache_valid) return 0;
-    if (g_inj_cache_mode != g_mode) return 0;
-    if (g_inj_cache_sel != g_sel) return 0;
-    if (g_inj_cache_map_active != g_map_active) return 0;
-    if (g_inj_cache_ncrc != g_ncrc) return 0;
-    if (g_inj_cache_fvf != g_st.fvf) return 0;
-    for (int s = 0; s < NSTAGE; s++)
-        if (g_inj_cache_tex[s] != g_st.tex[s]) return 0;
-    return 1;
-}
-
-static void inj_cache_store(int want, int tmap)
-{
-    g_inj_cache_valid = 1;
-    g_inj_cache_mode = g_mode;
-    g_inj_cache_sel = g_sel;
-    g_inj_cache_map_active = g_map_active;
-    g_inj_cache_ncrc = g_ncrc;
-    g_inj_cache_fvf = g_st.fvf;
-    for (int s = 0; s < NSTAGE; s++) g_inj_cache_tex[s] = g_st.tex[s];
-    g_inj_cache_want = want;
-    g_inj_cache_tmap = tmap;
-    g_inj_cache_target = g_target_tex;
-    g_inj_cache_stage = g_target_stage;
-}
-
-static void refresh_state_from_device(void)
-{
-    /* Slow path: only used when draw_hooks_only=1 (no Set* hooks). */
+    /* Used when Set* hooks are not installed (minimal_hooks/draw_hooks_only).
+     * full=0: light probe (stage0 tex + FVF + alphablend + stage7 colorop) to
+     *         detect material changes; if changed, escalate to full refresh.
+     * full=1: read textures (stages 0..scan_stages-1) + FVF/RS/stage7 op.
+     * TFactor is refreshed separately only when needed. */
     typedef HRESULT (WINAPI *gt_fn)(void*,DWORD,void**);
     typedef HRESULT (WINAPI *grs_fn)(void*,DWORD,DWORD*);
     typedef HRESULT (WINAPI *gss_fn)(void*,DWORD,DWORD,DWORD*);
@@ -2323,78 +2441,100 @@ static void refresh_state_from_device(void)
     typedef ULONG   (WINAPI *rel_fn)(void*);
     if (!g_dev0) return;
     void **vt = *(void***)g_dev0;
-    for (DWORD s = 0; s < NSTAGE; s++) {
+
+    if (!full) {
+        /* Cheap per-draw probe: detect material changes without full scan.
+         * Check scanned texture slots + key states; escalate on any change. */
+        for (DWORD s = 0; s < (DWORD)g_scan_stages && !full; s++) {
+            void *tex = NULL;
+            if (((gt_fn)vt[64])(g_dev0, s, &tex) == 0 && tex) {
+                int changed = (g_st.tex[s] != tex);
+                ((rel_fn)(*(void***)tex)[2])(tex);
+                if (changed) full = 1;
+            } else {
+                if (g_st.tex[s] != NULL) full = 1;
+            }
+        }
+        DWORD v = 0;
+        if (!full && ((gfvf_fn)vt[90])(g_dev0, &v) == 0 && v != g_st.fvf) full = 1;
+        if (!full && ((grs_fn)vt[58])(g_dev0, D3DRS_ALPHABLEND_, &v) == 0 && v != g_st.rs[D3DRS_ALPHABLEND_]) full = 1;
+        if (!full && ((gss_fn)vt[68])(g_dev0, 7, D3DTSS_COLOROP_, &v) == 0 && v != g_st.sts[7][D3DTSS_COLOROP_]) full = 1;
+        if (!full) return; /* same material: no full scan */
+    }
+
+    /* Full refresh (material change / cache miss). */
+    for (DWORD s = 0; s < (DWORD)g_scan_stages; s++) {
         void *tex = NULL;
         if (((gt_fn)vt[64])(g_dev0, s, &tex) == 0 && tex) { /* 64 = GetTexture */
-            /* GetTexture increments refcount */
-            if (g_st.tex[s] != tex) { g_st.tex[s] = tex; inj_cache_invalidate(); }
+            if (g_st.tex[s] != tex) { g_st.tex[s] = tex; }
             ((rel_fn)(*(void***)tex)[2])(tex);
         } else {
-            if (g_st.tex[s] != NULL) { g_st.tex[s] = NULL; inj_cache_invalidate(); }
+            if (g_st.tex[s] != NULL) { g_st.tex[s] = NULL; }
         }
+    }
+    /* Clear unscanned stages so stale pointers don't confuse cache. */
+    for (DWORD s = (DWORD)g_scan_stages; s < NSTAGE; s++) {
+        if (g_st.tex[s] != NULL) { g_st.tex[s] = NULL; }
     }
     g_stage0 = texinfo_get(g_st.tex[0]);
     DWORD v = 0;
-    if (((gfvf_fn)vt[90])(g_dev0, &v) == 0 && v != g_st.fvf) { g_st.fvf = v; inj_cache_invalidate(); } /* 90 = GetFVF */
+    if (((gfvf_fn)vt[90])(g_dev0, &v) == 0 && v != g_st.fvf) { g_st.fvf = v; } /* 90 = GetFVF */
     if (((grs_fn)vt[58])(g_dev0, D3DRS_ALPHABLEND_, &v) == 0) g_st.rs[D3DRS_ALPHABLEND_] = v; /* 58 = GetRenderState */
-    if (((grs_fn)vt[58])(g_dev0, D3DRS_TEXTUREFACTOR_, &v) == 0) g_st.rs[D3DRS_TEXTUREFACTOR_] = v;
     if (((gss_fn)vt[68])(g_dev0, 7, D3DTSS_COLOROP_, &v) == 0) g_st.sts[7][D3DTSS_COLOROP_] = v; /* 68 = GetTextureStageState */
 }
 
 static void injection_on_draw(void)
 {
-    /* Fast path for mode 0: no per-draw material scan/state work. */
-    static DWORD last_poll = 0;
-    DWORD now = GetTickCount();
-    if (now - last_poll >= 400) { last_poll = now; poll_mode_key(); }
+    /* NOTHING in here may call user32 (GetAsyncKeyState & co.).  Hotkey polling
+     * lives in Hook_Present: a GetAsyncKeyState is a server round trip under
+     * Wine (~70 us), and doing it per draw cost ~206 us/draw, i.e. the entire
+     * frame budget (v40 profile: draw=8.6 s per 10 s at 11 fps). */
     if (g_mode == 0) {
-        if (g_injected) { remove_injection(); InterlockedIncrement(&g_removed); }
+        if (g_injected) { remove_injection(); STAT_INC(g_removed); }
         return;
     }
-    if (g_mode != 5) {
-        /* Modes 1‑4: only need the material signature once per material,
-        skip the per‑draw poll/note chain. */
-        if (!g_injected) return;          /* already off – nothing to do */
-        /* otherwise just do the texture‑factor refresh, skip everything else */
-        g_tfactor = compute_tfactor();
-        if (g_tfactor != g_last_tf) {
-            raw_setrs(D3DRS_TEXTUREFACTOR_, g_tfactor);
-            g_last_tf = g_tfactor;
-        }
-        return;
-    }
-    /* When active, poll_mode_key() above already ran; still poll others. */
-    poll_select_key();
-    poll_map_key();
-    poll_report_key();
-    if (g_draw_hooks_only) refresh_state_from_device();
+
+    /* Experimental draw-only mode has no Set* hooks, so the state cache has to
+     * be read back each draw (slow by design; normal maps do not persist in
+     * this mode - kept for hook-overhead experiments only). */
+    if (g_draw_hooks_only)
+        refresh_state_from_device(1);
 
     /* Expensive debug stats only when tracing / draw-reporting is active. */
-    if (g_trace) {
+    if (g_trace || g_log_enabled) {
         note_drawstat();
         if (g_stage0) {
-            InterlockedIncrement(&g_stage0->draws);
+            STAT_INC(g_stage0->draws);
             if (g_stage0->have_desc && g_stage0->w >= 512 && g_stage0->h >= 512)
-                InterlockedExchangeAdd(&g_stage0->verts, g_draw_verts);
+                STAT_ADD(g_stage0->verts, g_draw_verts);
         }
     }
 
+    /* O(1) material decision: fingerprint the bound stages + the few states
+     * the decision depends on, and reuse the answer for repeat materials. */
+    unsigned long long mkey = mat_key();
+    matmemo_t *me = &g_memo[mkey & (NMEMO - 1)];
+    int memo_hit = (me->valid && me->key == mkey);
+    if (g_profile) { g_prof_draws++; if (memo_hit) g_prof_memo_hit++; else g_prof_memo_miss++; }
+
     int tmap = -1;
-    if (inj_cache_match()) {
-        tmap = g_inj_cache_tmap;
-        g_target_tex = g_inj_cache_target;
-        g_target_stage = g_inj_cache_stage;
+    if (memo_hit) {
+        tmap = me->map;
+        g_target_tex = me->tgt;
+        g_target_stage = me->stage;
         g_tex_sel = (tmap >= 0 && tmap < g_nmaps) ? g_tex_real[tmap] : NULL;
-        if (!g_inj_cache_want) {
-            if (g_injected) { remove_injection(); InterlockedIncrement(&g_removed); }
+        if (!me->want) {
+            if (g_injected) { remove_injection(); STAT_INC(g_removed); }
             return;
         }
     } else {
+        unsigned long long _pscan = prof_begin();
         /* Choose which configured normal map (if any) belongs to this draw. */
         if (g_mode == 5) {
+            if (g_profile) g_prof_picks++;
             tmap = pick_target();
             g_tex_sel = (tmap >= 0 && tmap < g_nmaps) ? g_tex_real[tmap] : NULL;
-            if (g_target_tex) {
+            if ((g_log_enabled || g_trace) && g_target_tex) {
                 static int last_stage = -2;
                 static DWORD last_crc = 0;
                 static int last_map = -2;
@@ -2413,20 +2553,32 @@ static void injection_on_draw(void)
         }
 
         if (!want_injection()) {
-            inj_cache_store(0, tmap);
-            if (g_injected) { remove_injection(); InterlockedIncrement(&g_removed); }
+            prof_end(PROF_SCAN, _pscan);
+            me->valid = 1; me->key = mkey; me->want = 0; me->map = tmap;
+            me->tgt = g_target_tex; me->stage = g_target_stage;
+            if (g_injected) { remove_injection(); STAT_INC(g_removed); }
             return;
         }
 
         /* Only textures on injectable (opaque, 2-stage) materials become F10 /
            tag-mode candidates.  This is what the normal map can actually reach. */
-        note_candidate(g_mode == 5 ? g_target_tex : g_stage0);
-        inj_cache_store(1, tmap);
+        if (g_trace || g_log_enabled) note_candidate(g_mode == 5 ? g_target_tex : g_stage0);
+        prof_end(PROF_SCAN, _pscan);
+        me->valid = 1; me->key = mkey; me->want = 1; me->map = tmap;
+        me->tgt = g_target_tex; me->stage = g_target_stage;
     }
 
     /* world matrix changes per object, so refresh the light every draw.
      * When worldlight is off (or mode gives constant colour), tfactor is constant. */
     if (g_worldlight || g_mode == 3 || !g_injected) {
+        if (g_draw_hooks_only) {
+            /* Only read TFactor when needed; full material probe happens above. */
+            if (g_worldlight) {
+                typedef HRESULT (WINAPI *grs_fn)(void*,DWORD,DWORD*);
+                void **vt = *(void***)g_dev0; DWORD tf = 0;
+                if (((grs_fn)vt[58])(g_dev0, D3DRS_TEXTUREFACTOR_, &tf) == 0) g_st.rs[D3DRS_TEXTUREFACTOR_] = tf;
+            }
+        }
         g_tfactor = compute_tfactor();
         if (g_tfactor != g_last_tf) {
             raw_setrs(D3DRS_TEXTUREFACTOR_, g_tfactor);
@@ -2437,8 +2589,8 @@ static void injection_on_draw(void)
     if (!g_injected || g_inj_map != tmap) {
         apply_injection();
         g_inj_map = tmap;
-        InterlockedIncrement(&g_applied);
-        if (InterlockedExchange(&g_first_logged, 1) == 0) {
+        STAT_INC(g_applied);
+        if (InterlockedExchange(&g_first_logged, 1) == 0 && (g_log_enabled || g_trace)) {
             plog("INJECT first material: stage=%d target_crc=0x%08lx stage6 was "
                  "op=%lu tex=%p, stage7 op=%lu, fvf=%08lx lighting=%lu ab=%lu\n",
                  g_target_stage,
@@ -2449,7 +2601,7 @@ static void injection_on_draw(void)
                  (unsigned long)g_st.rs[D3DRS_ALPHABLEND_]);
         }
     }
-    InterlockedIncrement(&g_inject_draws);
+    STAT_INC(g_inject_draws);
     if (g_trace) note_inj_fvf(g_st.fvf);
 }
 
@@ -2474,45 +2626,53 @@ static HRESULT WINAPI Hook_DrawIndexedPrimitive(void *s, DWORD pt, INT bv, UINT 
 
 static HRESULT WINAPI Hook_SetTextureStageState(void *s, DWORD stage, DWORD type, DWORD value)
 {
-    if (g_trace) InterlockedIncrement(&g_sts_hits);
+    unsigned long long _pst = prof_begin();
+    if (g_trace) STAT_INC(g_sts_hits);
     if (find_dev(s) && stage < NSTAGE && type < NSTS) {
         DWORD old = g_st.sts[stage][type];
         if (old != value) {
             g_st.sts[stage][type] = value;
             if (g_trace) acc_change(CAT_STS, (int)(stage * NSTS + type), old, value);
         }
-        if (g_injected && stage >= 6)
+        if (g_injected && stage >= 6) {
+            if (g_profile) g_prof_sts6++;
             value = inj_sts_value(stage, type, value);
+        }
     }
+    prof_end(PROF_STS, _pst);
     typedef HRESULT (WINAPI *f)(void*,DWORD,DWORD,DWORD);
     return ((f)g_orig[67])(s, stage, type, value);
 }
 
 static HRESULT WINAPI Hook_SetRenderState(void *s, DWORD state, DWORD value)
 {
-    if (g_trace) InterlockedIncrement(&g_rs_hits);
+    unsigned long long _prs = prof_begin();
+    if (g_trace) STAT_INC(g_rs_hits);
     if (find_dev(s) && state < NRS) {
         DWORD old = g_st.rs[state];
         if (old != value) { g_st.rs[state] = value; if (g_trace) acc_change(CAT_RS, (int)state, old, value); }
         if (g_injected && state == D3DRS_TEXTUREFACTOR_)
             value = tfactor_now();
     }
+    prof_end(PROF_RS, _prs);
     typedef HRESULT (WINAPI *f)(void*,DWORD,DWORD);
     return ((f)g_orig[57])(s, state, value);
 }
 
 static HRESULT WINAPI Hook_SetTexture(void *s, DWORD stage, void *tex)
 {
+    unsigned long long _ptx = prof_begin();
     int mine = find_dev(s) && stage < NSTAGE;
     if (mine) {
         void *old = g_st.tex[stage];
         if (old != tex) {
+            /* No memo flush here: mat_key() fingerprints g_st.tex[0..7], so a
+             * texture change already misses the affected memo slots. */
             g_st.tex[stage] = tex;
-            inj_cache_invalidate();
         }
         if (stage == 0) g_stage0 = texinfo_get(tex);
         if (g_trace) {
-            InterlockedIncrement(&g_tex_hits);
+            STAT_INC(g_tex_hits);
             if (old != tex) acc_change(CAT_TEX, (int)stage, (uintptr_t)old, (uintptr_t)tex);
             if (tex && (g_log_enabled || g_hashlog)) {
                 texinfo_t *bt = texinfo_get(tex);
@@ -2535,6 +2695,7 @@ static HRESULT WINAPI Hook_SetTexture(void *s, DWORD stage, void *tex)
             if (tex) texcat_note(tex);
         }
     }
+    prof_end(PROF_TEX, _ptx);
     typedef HRESULT (WINAPI *f)(void*,DWORD,void*);
     void *use = (mine && g_injected && stage == 6) ? current_normal() : tex;
     return ((f)g_orig[65])(s, stage, use);
@@ -2542,12 +2703,13 @@ static HRESULT WINAPI Hook_SetTexture(void *s, DWORD stage, void *tex)
 
 static HRESULT WINAPI Hook_SetFVF(void *s, DWORD fvf)
 {
+    unsigned long long _pfv = prof_begin();
     if (find_dev(s)) {
         DWORD old = g_st.fvf;
         if (old != fvf) {
             g_st.fvf = fvf;
             if (g_trace) {
-                InterlockedIncrement(&g_fvf_hits);
+                STAT_INC(g_fvf_hits);
                 acc_change(CAT_MISC, 0, old, fvf);
                 int seen = 0;
                 for (int i = 0; i < g_nfvf; i++) if (g_fvf_seen[i] == fvf) { seen = 1; break; }
@@ -2555,6 +2717,7 @@ static HRESULT WINAPI Hook_SetFVF(void *s, DWORD fvf)
             }
         }
     }
+    prof_end(PROF_FVF, _pfv);
     typedef HRESULT (WINAPI *f)(void*,DWORD);
     return ((f)g_orig[89])(s, fvf);
 }
@@ -2566,7 +2729,7 @@ static HRESULT WINAPI Hook_SetVertexShader(void *s, void *sh)
         if (old != sh) {
             g_st.vs = sh;
             if (g_trace) {
-                InterlockedIncrement(&g_shader_hits);
+                STAT_INC(g_shader_hits);
                 acc_change(CAT_MISC, 1, (uintptr_t)old, (uintptr_t)sh);
                 int seen = 0;
                 for (int i = 0; i < g_nvs; i++) if (g_vs_seen[i] == sh) { seen = 1; break; }
@@ -2585,7 +2748,7 @@ static HRESULT WINAPI Hook_SetPixelShader(void *s, void *sh)
         if (old != sh) {
             g_st.ps = sh;
             if (g_trace) {
-                InterlockedIncrement(&g_shader_hits);
+                STAT_INC(g_shader_hits);
                 acc_change(CAT_MISC, 2, (uintptr_t)old, (uintptr_t)sh);
                 int seen = 0;
                 for (int i = 0; i < g_nps; i++) if (g_ps_seen[i] == sh) { seen = 1; break; }
@@ -2642,7 +2805,7 @@ static HRESULT WINAPI Hook_SetTransform(void *s, DWORD state, const void *m)
 
 static HRESULT WINAPI Hook_CreateStateBlock(void *s, DWORD type, void **out)
 {
-    InterlockedIncrement(&g_sb_hits);
+    STAT_INC(g_sb_hits);
     plog("CreateStateBlock type=%lu\n", (unsigned long)type);
     typedef HRESULT (WINAPI *f)(void*,DWORD,void**);
     return ((f)g_orig[59])(s, type, out);
@@ -2650,7 +2813,7 @@ static HRESULT WINAPI Hook_CreateStateBlock(void *s, DWORD type, void **out)
 
 static HRESULT WINAPI Hook_BeginStateBlock(void *s)
 {
-    InterlockedIncrement(&g_sb_hits);
+    STAT_INC(g_sb_hits);
     plog("BeginStateBlock (state capture may go stale)\n");
     typedef HRESULT (WINAPI *f)(void*);
     return ((f)g_orig[60])(s);
@@ -2658,7 +2821,7 @@ static HRESULT WINAPI Hook_BeginStateBlock(void *s)
 
 static HRESULT WINAPI Hook_EndStateBlock(void *s, void **out)
 {
-    InterlockedIncrement(&g_sb_hits);
+    STAT_INC(g_sb_hits);
     plog("EndStateBlock\n");
     typedef HRESULT (WINAPI *f)(void*,void**);
     return ((f)g_orig[61])(s, out);
@@ -2667,12 +2830,14 @@ static HRESULT WINAPI Hook_EndStateBlock(void *s, void **out)
 static HRESULT WINAPI Hook_DrawPrimitive(void *s, DWORD pt, UINT sv, UINT pc)
 {
     /* no atomic counter in hot path */
+    unsigned long long _pdr = prof_begin();
     if (find_dev(s)) {
         note_pre_draw();
         note_draw_begin(pt, (INT)sv, pc);
         g_draw_verts = (LONG)pc * ((pt == 4 /* D3DPT_TRIANGLELIST */) ? 3 : 1);
         injection_on_draw();
     }
+    prof_end(PROF_DRAW, _pdr);
     typedef HRESULT (WINAPI *f)(void*,DWORD,UINT,UINT);
     return ((f)g_orig[81])(s, pt, sv, pc);
 }
@@ -2681,12 +2846,14 @@ static HRESULT WINAPI Hook_DrawIndexedPrimitive(void *s, DWORD pt, INT bv, UINT 
                                                 UINT nv, UINT si, UINT pc)
 {
     /* no atomic counter in hot path */
+    unsigned long long _pdr = prof_begin();
     if (find_dev(s)) {
         note_pre_draw();
         note_draw_begin(pt, mv, nv);
         g_draw_verts = (LONG)nv;
         injection_on_draw();
     }
+    prof_end(PROF_DRAW, _pdr);
     typedef HRESULT (WINAPI *f)(void*,DWORD,INT,UINT,UINT,UINT,UINT);
     return ((f)g_orig[82])(s, pt, bv, mv, nv, si, pc);
 }
@@ -2694,21 +2861,43 @@ static HRESULT WINAPI Hook_DrawIndexedPrimitive(void *s, DWORD pt, INT bv, UINT 
 static HRESULT WINAPI Hook_Present(void *s, const void *src, const void *dst, void *wnd, const void *dirty)
 {
     static DWORD last = 0;
+    static DWORD prev_ms = 0;
+    static LONG prev_frames = 0;
+    InterlockedIncrement(&g_frames);
     DWORD now = GetTickCount();
-    if (now - last >= 250) {
-        last = now;
+
+    /* Hotkeys: polled here, once per presented frame (each poll self-gates at
+     * ~120 ms).  Never from the draw path - GetAsyncKeyState is a server round
+     * trip under Wine and per-draw polling was the mode-5 bottleneck. */
+    {
         int old_mode = g_mode;
         poll_mode_key();
         if (g_mode != old_mode) {
             if (g_mode == 0) remove_heavy_hooks();
             else install_heavy_hooks();
         }
-        if (g_mode != 0) {
-            /* keep other hotkeys responsive even when no draws hit our path */
-            poll_select_key();
-            poll_map_key();
-            poll_report_key();
+        poll_select_key();
+        poll_map_key();
+        poll_report_key();
+    }
+
+    if (now - last >= 250) {
+        last = now;
+        /* FPS over the interval before this sample, attributed to the mode
+         * that was active during it (toggles happen below, so a mode change
+         * never contaminates the previous interval). */
+        if (prev_ms) {
+            DWORD dt = now - prev_ms;
+            if (dt >= 100 && dt < 5000) {
+                int m = (g_mode >= 0 && g_mode < NMODEFPS) ? g_mode : 0;
+                unsigned long long df = (unsigned long long)(g_frames - prev_frames);
+                g_fps_frames[m] += df;
+                g_fps_ms[m] += dt;
+                g_fps_last = (double)df * 1000.0 / (double)dt;
+            }
         }
+        prev_ms = now;
+        prev_frames = g_frames;
         update_title();
     }
     typedef HRESULT (WINAPI *f)(void*,const void*,const void*,void*,const void*);
@@ -2753,7 +2942,9 @@ static void OnDeviceCaptured(const char *how, void *dev)
         {108, (void*)Hook_SetPixelShader,        "SetPixelShader" },
     };
     static const struct { int slot; void *fn; const char *name; } hooktab_min[] = {
-        /* Minimal set needed for injection decisions/application. */
+        /* Default set: just what the material decision needs.  The Set* hooks
+         * keep the state cache live *and* re-apply our stage 6/7 state while
+         * injected, which is what makes the normal map persist. */
         { 17, (void*)Hook_Present,               "Present" },
         { 57, (void*)Hook_SetRenderState,        "SetRenderState" },
         { 65, (void*)Hook_SetTexture,            "SetTexture" },
@@ -2763,7 +2954,10 @@ static void OnDeviceCaptured(const char *how, void *dev)
         { 89, (void*)Hook_SetFVF,                "SetFVF" },
     };
     static const struct { int slot; void *fn; const char *name; } hooktab_drawonly[] = {
-        /* Experimental: avoid Set* hooks; query state in draw hook. */
+        /* EXPERIMENTAL (draw_hooks_only=1): no Set* hooks, state is read back
+         * with Get* each draw.  Normal maps do not persist in this mode (the
+         * engine's own stage 6/7 writes are no longer remapped), so it exists
+         * purely for hook-overhead measurements. */
         { 17, (void*)Hook_Present,               "Present" },
         { 81, (void*)Hook_DrawPrimitive,         "DrawPrimitive" },
         { 82, (void*)Hook_DrawIndexedPrimitive,  "DrawIndexedPrimitive" },
@@ -2844,7 +3038,7 @@ static HRESULT WINAPI Detour_CreateDevice(void *self, UINT adapter, DWORD devtyp
                                           HWND hwnd, DWORD flags, void *pp,
                                           void **out)
 {
-    InterlockedIncrement(&g_cd_hits);
+    STAT_INC(g_cd_hits);
     if (hwnd) g_hwnd = hwnd;
     plog("CreateDevice ENTER self=%p adapter=%u type=%lu flags=0x%lx out=%p\n",
          self, adapter, (unsigned long)devtype, (unsigned long)flags, out);
@@ -2860,7 +3054,7 @@ static HRESULT WINAPI Detour_CreateDeviceEx(void *self, UINT adapter, DWORD devt
                                             HWND hwnd, DWORD flags, void *pp,
                                             void *mode, void **out)
 {
-    InterlockedIncrement(&g_cdex_hits);
+    STAT_INC(g_cdex_hits);
     if (hwnd) g_hwnd = hwnd;
     plog("CreateDeviceEx ENTER self=%p adapter=%u type=%lu flags=0x%lx out=%p\n",
          self, adapter, (unsigned long)devtype, (unsigned long)flags, out);
@@ -2921,6 +3115,7 @@ static DWORD WINAPI InitThread(LPVOID param)
 static void dump_cand_report(void)
 {
     out_t o = { g_buf, sizeof(g_buf) };
+    if (!(g_log_enabled || g_trace)) return;
     out_fmt(&o, "CANDRPT n=%d sel=%d:", g_ncand, g_sel);
     for (int i = 0; i < g_ncand; i++) {
         texinfo_t *t = g_cand[i];
@@ -2935,11 +3130,59 @@ static void dump_cand_report(void)
     bigdump(g_buf, (size_t)(o.p - g_buf));
 }
 
+/* Hot-path profile, one line per heartbeat, appended to proxy_profile.txt.
+ * Numbers are for the interval since the previous line: 'us' is total time
+ * spent in that bucket (so us/10e6 is the fraction of wall time; us/calls is
+ * the per-call cost).  Only written when profile=1. */
+static void profile_report(void)
+{
+    static unsigned long long pt[PROF_NB];
+    static long pc[PROF_NB];
+    if (!g_profile) return;
+    char path[MAX_PATH];
+    game_path(path, sizeof(path), "proxy_profile.txt");
+    FILE *fp = fopen(path, "a");
+    if (!fp) return;
+    fprintf(fp, "PROF " PROTO_VER " draws=%ld memo[hit=%ld miss=%ld] picks=%ld crc[calls=%ld computes=%ld] sts6=%ld",
+            g_prof_draws, g_prof_memo_hit, g_prof_memo_miss, g_prof_picks,
+            g_prof_crc_calls, g_prof_crc_computes, g_prof_sts6);
+    for (int i = 0; i < PROF_NB; i++) {
+        unsigned long long dt = g_prof_ticks[i] - pt[i];
+        long dc = g_prof_calls[i] - pc[i];
+        double us = g_tsc_hz ? (double)dt * 1e6 / (double)g_tsc_hz : 0.0;
+        fprintf(fp, " %s=%.0fus/%ld", g_prof_name[i], us, dc);
+        pt[i] = g_prof_ticks[i];
+        pc[i] = g_prof_calls[i];
+    }
+    fprintf(fp, " tsc_hz=%llu fps[", g_tsc_hz);
+    int nf = 0;
+    for (int m = 0; m < NMODEFPS; m++) {
+        if (!g_fps_ms[m]) continue;
+        fprintf(fp, "%s%d=%.1f", nf++ ? " " : "", m,
+                (double)g_fps_frames[m] * 1000.0 / (double)g_fps_ms[m]);
+    }
+    fprintf(fp, "%s]\n", nf ? "" : "none");
+    fclose(fp);
+}
+
 static DWORD WINAPI HeartbeatThread(LPVOID param)
 {
     (void)param;
+    if (g_profile) {
+        /* calibrate the TSC against QPC so the profiler can report microseconds */
+        LARGE_INTEGER f, a, b;
+        if (QueryPerformanceFrequency(&f) && QueryPerformanceCounter(&a)) {
+            unsigned long long t0 = prof_now();
+            do { QueryPerformanceCounter(&b); }
+            while ((double)(b.QuadPart - a.QuadPart) < 0.005 * (double)f.QuadPart);
+            unsigned long long t1 = prof_now();
+            double secs = (double)(b.QuadPart - a.QuadPart) / (double)f.QuadPart;
+            if (secs > 0.0005) g_tsc_hz = (unsigned long long)((double)(t1 - t0) / secs);
+        }
+    }
     for (int i = 0; i < 120; i++) {
         Sleep(10000);
+        profile_report();
         plog("heartbeat %d: dev=%p draws=%ld prim=%ld idx=%ld mode=%d inj=%d "
              "injdraws=%ld applied=%ld removed=%ld rej[mode=%ld tex=%ld ab=%ld s7=%ld hash=%ld]\n",
              i, g_dev0, g_draws, g_drawprim, g_drawidx, g_mode, g_injected,
@@ -2967,7 +3210,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
                                     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
             if (hf != INVALID_HANDLE_VALUE) {
                 DWORD w;
-                const char *banner = "proxy_winmm.dll loaded OK (dot3-inject prototype v34)\n";
+                const char *banner = "proxy_winmm.dll loaded OK (dot3-inject prototype " PROTO_VER ")\n";
                 WriteFile(hf, banner, (DWORD)strlen(banner), &w, NULL);
                 CloseHandle(hf);
             }
